@@ -28,7 +28,9 @@ cp .env.example .env
 
 修改里面的 `PASSWORD` `EMOS_TOKEN` `VIDEO_ROOT`
 
-R2 分片上传超时可通过 `R2_UPLOAD_TIMEOUT` 单独调整，默认 `10m`。
+分片上传（Google Drive 与 R2）超时可通过 `UPLOAD_TIMEOUT` 单独调整，默认 `10m`（旧的 `R2_UPLOAD_TIMEOUT` 仍可作为别名使用）。
+
+监听地址不是本机回环地址（如默认的 `0.0.0.0`）时，必须设置 `USERNAME` 和 `PASSWORD`，否则程序拒绝启动。
 
 ## 启动
 

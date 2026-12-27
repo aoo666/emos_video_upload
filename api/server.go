@@ -54,9 +54,10 @@ type Server struct {
 	static     fs.FS
 	httpServer *http.Server
 	auth       *Auth
-	httpClient *http.Client
-	r2Client   *http.Client
-	closeOnce  sync.Once
+	// uploadClient is used for large chunk uploads to Google Drive and R2;
+	// it must not use the short API timeout.
+	uploadClient *http.Client
+	closeOnce    sync.Once
 }
 
 func validTVTaskNumbers(seasonNumber, episodeNumber int) bool {
@@ -77,13 +78,12 @@ func NewServer(cfg Config, static fs.FS) (*Server, error) {
 		return nil, err
 	}
 	server := &Server{
-		cfg:        cfg,
-		db:         db,
-		emos:       emos,
-		static:     static,
-		auth:       NewAuth(cfg.Username, cfg.Password),
-		httpClient: &http.Client{Timeout: cfg.HTTPTimeout},
-		r2Client:   &http.Client{Timeout: cfg.R2UploadTimeout},
+		cfg:          cfg,
+		db:           db,
+		emos:         emos,
+		static:       static,
+		auth:         NewAuth(cfg.Username, cfg.Password),
+		uploadClient: &http.Client{Timeout: cfg.UploadTimeout},
 	}
 	server.tasks = NewTaskManager(server)
 	server.httpServer = &http.Server{
