@@ -113,8 +113,12 @@ func (d *Database) initializeSchema(ctx context.Context) error {
 			expires_at TEXT NOT NULL,
 			completed INTEGER NOT NULL DEFAULT 0,
 			presigns_json TEXT NOT NULL DEFAULT '',
+			presigns_expires_at TEXT NOT NULL DEFAULT '',
+			part_size INTEGER NOT NULL DEFAULT 0,
 			multipart_parts_json TEXT NOT NULL DEFAULT '',
 			multipart_completed INTEGER NOT NULL DEFAULT 0,
+			save_attempted INTEGER NOT NULL DEFAULT 0,
+			media_id TEXT NOT NULL DEFAULT '',
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		);
@@ -141,7 +145,56 @@ func (d *Database) initializeSchema(ctx context.Context) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit sqlite schema setup: %w", err)
 	}
+	return d.migrate(ctx)
+}
+
+// migrate adds columns introduced after the first release. Existing databases
+// keep their tasks and resume state instead of needing dbdata deleted.
+func (d *Database) migrate(ctx context.Context) error {
+	columns := []struct{ table, name, definition string }{
+		{"upload_tokens", "presigns_expires_at", "TEXT NOT NULL DEFAULT ''"},
+		{"upload_tokens", "part_size", "INTEGER NOT NULL DEFAULT 0"},
+		{"upload_tokens", "save_attempted", "INTEGER NOT NULL DEFAULT 0"},
+		{"upload_tokens", "media_id", "TEXT NOT NULL DEFAULT ''"},
+	}
+	for _, column := range columns {
+		exists, err := d.columnExists(ctx, column.table, column.name)
+		if err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		statement := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", column.table, column.name, column.definition)
+		if _, err := d.sql.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("migrate %s.%s: %w", column.table, column.name, err)
+		}
+	}
+	if _, err := d.sql.ExecContext(ctx, `PRAGMA user_version = 1`); err != nil {
+		return fmt.Errorf("set schema version: %w", err)
+	}
 	return nil
+}
+
+func (d *Database) columnExists(ctx context.Context, table, column string) (bool, error) {
+	rows, err := d.sql.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, columnType string
+		var notNull, primaryKey int
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func (d *Database) Close() error {
@@ -445,15 +498,20 @@ type UploadTokenRecord struct {
 	ExpiresAt          time.Time
 	Completed          bool
 	PresignsJSON       string
+	PresignsExpiresAt  time.Time
+	PartSize           int64
 	MultipartPartsJSON string
 	MultipartCompleted bool
+	SaveAttempted      bool
+	MediaID            string
 }
 
 func (d *Database) GetUploadToken(ctx context.Context, cacheKey string) (UploadTokenRecord, error) {
 	return scanUploadToken(d.sql.QueryRowContext(ctx, `
 		SELECT cache_key, path, file_size, file_mtime_ns, storage, token_type,
 			file_id, upload_url, raw_json, expires_at, completed,
-			presigns_json, multipart_parts_json, multipart_completed
+			presigns_json, presigns_expires_at, part_size, multipart_parts_json,
+			multipart_completed, save_attempted, media_id
 		FROM upload_tokens WHERE cache_key = ?
 	`, cacheKey))
 }
@@ -464,8 +522,9 @@ func (d *Database) SaveUploadToken(ctx context.Context, record UploadTokenRecord
 		INSERT INTO upload_tokens (
 			cache_key, path, file_size, file_mtime_ns, storage, token_type, file_id,
 			upload_url, raw_json, expires_at, completed, presigns_json,
-			multipart_parts_json, multipart_completed, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			presigns_expires_at, part_size, multipart_parts_json, multipart_completed,
+			save_attempted, media_id, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(cache_key) DO UPDATE SET
 			path = excluded.path,
 			file_size = excluded.file_size,
@@ -478,22 +537,39 @@ func (d *Database) SaveUploadToken(ctx context.Context, record UploadTokenRecord
 			expires_at = excluded.expires_at,
 			completed = excluded.completed,
 			presigns_json = excluded.presigns_json,
+			presigns_expires_at = excluded.presigns_expires_at,
+			part_size = excluded.part_size,
 			multipart_parts_json = excluded.multipart_parts_json,
 			multipart_completed = excluded.multipart_completed,
+			save_attempted = excluded.save_attempted,
+			media_id = excluded.media_id,
 			updated_at = excluded.updated_at
 	`, record.CacheKey, record.Path, record.FileSize, record.FileMtimeNS, record.Storage,
 		record.TokenType, record.FileID, record.UploadURL, record.RawJSON,
 		formatTime(record.ExpiresAt), boolInt(record.Completed), record.PresignsJSON,
-		record.MultipartPartsJSON, boolInt(record.MultipartCompleted), now, now)
+		formatTime(record.PresignsExpiresAt), record.PartSize,
+		record.MultipartPartsJSON, boolInt(record.MultipartCompleted),
+		boolInt(record.SaveAttempted), record.MediaID, now, now)
 	return err
 }
 
-func (d *Database) SaveMultipartPresigns(ctx context.Context, cacheKey, value string) error {
+func (d *Database) SaveMultipartPresigns(ctx context.Context, cacheKey, value string, partSize int64, expiresAt time.Time) error {
 	_, err := d.sql.ExecContext(ctx, `
 		UPDATE upload_tokens
-		SET presigns_json = ?, updated_at = ?
+		SET presigns_json = ?, presigns_expires_at = ?, part_size = ?, updated_at = ?
 		WHERE cache_key = ?
-	`, value, formatTime(time.Now()), cacheKey)
+	`, value, formatTime(expiresAt), partSize, formatTime(time.Now()), cacheKey)
+	return err
+}
+
+// ExpireMultipartPresigns marks cached presigned URLs as expired so the next
+// attempt fetches fresh ones (for example after an HTTP 403).
+func (d *Database) ExpireMultipartPresigns(ctx context.Context, cacheKey string) error {
+	_, err := d.sql.ExecContext(ctx, `
+		UPDATE upload_tokens
+		SET presigns_expires_at = ?, updated_at = ?
+		WHERE cache_key = ?
+	`, formatTime(time.Now().Add(-time.Minute)), formatTime(time.Now()), cacheKey)
 	return err
 }
 
@@ -514,11 +590,22 @@ func (d *Database) MarkMultipartCompleted(ctx context.Context, cacheKey string) 
 	return err
 }
 
-func (d *Database) CompleteUploadToken(ctx context.Context, cacheKey string) error {
+// MarkSaveAttempted records that SaveVideo is about to be called. If the
+// process dies or the response is lost, the next attempt knows the result is
+// unknown and must check EMOS before saving again.
+func (d *Database) MarkSaveAttempted(ctx context.Context, cacheKey string) error {
 	_, err := d.sql.ExecContext(ctx, `
-		UPDATE upload_tokens SET completed = 1, updated_at = ?
+		UPDATE upload_tokens SET save_attempted = 1, updated_at = ?
 		WHERE cache_key = ?
 	`, formatTime(time.Now()), cacheKey)
+	return err
+}
+
+func (d *Database) CompleteUploadToken(ctx context.Context, cacheKey, mediaID string) error {
+	_, err := d.sql.ExecContext(ctx, `
+		UPDATE upload_tokens SET completed = 1, media_id = ?, updated_at = ?
+		WHERE cache_key = ?
+	`, mediaID, formatTime(time.Now()), cacheKey)
 	return err
 }
 
@@ -559,20 +646,22 @@ func scanTask(row scanner) (TaskRecord, error) {
 
 func scanUploadToken(row scanner) (UploadTokenRecord, error) {
 	var record UploadTokenRecord
-	var expiresAt string
-	var completed int
-	var multipartCompleted int
+	var expiresAt, presignsExpiresAt string
+	var completed, multipartCompleted, saveAttempted int
 	if err := row.Scan(
 		&record.CacheKey, &record.Path, &record.FileSize, &record.FileMtimeNS,
 		&record.Storage, &record.TokenType, &record.FileID, &record.UploadURL,
 		&record.RawJSON, &expiresAt, &completed, &record.PresignsJSON,
-		&record.MultipartPartsJSON, &multipartCompleted,
+		&presignsExpiresAt, &record.PartSize, &record.MultipartPartsJSON,
+		&multipartCompleted, &saveAttempted, &record.MediaID,
 	); err != nil {
 		return UploadTokenRecord{}, err
 	}
 	record.ExpiresAt = parseTime(expiresAt)
+	record.PresignsExpiresAt = parseTime(presignsExpiresAt)
 	record.Completed = completed != 0
 	record.MultipartCompleted = multipartCompleted != 0
+	record.SaveAttempted = saveAttempted != 0
 	return record, nil
 }
 
@@ -582,6 +671,9 @@ func parseTime(value string) time.Time {
 }
 
 func formatTime(value time.Time) string {
+	if value.IsZero() {
+		return ""
+	}
 	return value.UTC().Format(time.RFC3339Nano)
 }
 
