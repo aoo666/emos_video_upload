@@ -233,3 +233,136 @@ func TestStartMarksFinishingRunForRestart(t *testing.T) {
 		t.Fatal("Start during an active run should mark it for restart")
 	}
 }
+
+func TestResolvePartSize(t *testing.T) {
+	// A stored part size wins over config changes so resume stays consistent.
+	size, count := resolvePartSize(50<<20, 1000<<20, 0, 0, 100<<20)
+	if size != 100<<20 || count != 10 {
+		t.Fatalf("cached part size: got %d/%d", size, count)
+	}
+	// Files needing more than 1000 parts grow the part size instead of failing.
+	size, count = resolvePartSize(5<<20, 20<<30, 0, 0, 0)
+	if count > maxMultipartParts || size <= 5<<20 {
+		t.Fatalf("part size should grow: got %d/%d", size, count)
+	}
+	// Server min/max clamps still apply.
+	size, _ = resolvePartSize(1<<20, 100<<20, 8<<20, 0, 0)
+	if size != 8<<20 {
+		t.Fatalf("min clamp: got %d", size)
+	}
+	size, _ = resolvePartSize(500<<20, 100<<20, 0, 64<<20, 0)
+	if size != 64<<20 {
+		t.Fatalf("max clamp: got %d", size)
+	}
+}
+
+func TestPresignExpiryAndValidation(t *testing.T) {
+	fetchedAt := time.Unix(1_700_000_000, 0)
+	presigns := []MultipartPresign{
+		{Number: 1, UploadURL: "https://example.com/part?X-Amz-Expires=3600"},
+		{Number: 2, UploadURL: "https://example.com/part2?X-Amz-Expires=3600"},
+	}
+	if err := validatePresigns(presigns, 2); err != nil {
+		t.Fatal(err)
+	}
+	expiry := presignExpiry(presigns, fetchedAt)
+	if want := fetchedAt.Add(58 * time.Minute); !expiry.Equal(want) {
+		t.Fatalf("expiry = %v, want %v", expiry, want)
+	}
+	// Without X-Amz-Expires, fall back to a conservative lifetime.
+	expiry = presignExpiry([]MultipartPresign{{Number: 1, UploadURL: "https://example.com/p"}}, fetchedAt)
+	if want := fetchedAt.Add(50 * time.Minute); !expiry.Equal(want) {
+		t.Fatalf("fallback expiry = %v, want %v", expiry, want)
+	}
+	if err := validatePresigns([]MultipartPresign{{Number: 1, UploadURL: "x"}, {Number: 1, UploadURL: "y"}}, 2); err == nil {
+		t.Fatal("duplicate part numbers should be rejected")
+	}
+	if err := validatePresigns([]MultipartPresign{{Number: 1, UploadURL: ""}}, 1); err == nil {
+		t.Fatal("empty upload URL should be rejected")
+	}
+}
+
+func TestMatchSavedMedia(t *testing.T) {
+	medias := []VideoMedia{
+		{MediaID: "other", MediaFileSize: 100, IsSelfUpload: false},
+		{MediaID: "mine", MediaFileSize: 100, IsSelfUpload: true},
+		{MediaID: "different-size", MediaFileSize: 200, IsSelfUpload: true},
+	}
+	mediaID, found := matchSavedMedia(medias, 100)
+	if !found || mediaID != "mine" {
+		t.Fatalf("got %q/%v", mediaID, found)
+	}
+	if _, found := matchSavedMedia(medias, 300); found {
+		t.Fatal("size mismatch should not match")
+	}
+}
+
+func TestMigrationAddsColumnsToExistingDatabase(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "old.db")
+
+	// Simulate a database created by the previous release.
+	legacy, err := OpenDatabase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, column := range []string{"presigns_expires_at", "part_size", "save_attempted", "media_id"} {
+		if _, err := legacy.sql.ExecContext(ctx, "ALTER TABLE upload_tokens DROP COLUMN "+column); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := legacy.sql.ExecContext(ctx, `PRAGMA user_version = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := OpenDatabase(path)
+	if err != nil {
+		t.Fatalf("opening legacy database should migrate, not fail: %v", err)
+	}
+	defer db.Close()
+	for _, column := range []string{"presigns_expires_at", "part_size", "save_attempted", "media_id"} {
+		exists, err := db.columnExists(ctx, "upload_tokens", column)
+		if err != nil || !exists {
+			t.Fatalf("column %s missing after migration (exists=%v err=%v)", column, exists, err)
+		}
+	}
+	var version int
+	if err := db.sql.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 1 {
+		t.Fatalf("user_version = %d, err = %v", version, err)
+	}
+}
+
+func TestSaveAttemptedAndCompletionRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	db, err := OpenDatabase(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	record := UploadTokenRecord{
+		CacheKey: "key-1", Path: "/videos/a.mkv", FileSize: 100, FileMtimeNS: 42,
+		Storage: "zn_r2_upload", TokenType: "multipart", FileID: "file-1",
+		RawJSON: "{}", ExpiresAt: time.Now().Add(time.Hour),
+	}
+	if err := db.SaveUploadToken(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkSaveAttempted(ctx, "key-1"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.GetUploadToken(ctx, "key-1")
+	if err != nil || !got.SaveAttempted || got.Completed {
+		t.Fatalf("after mark: %+v err=%v", got, err)
+	}
+	if err := db.CompleteUploadToken(ctx, "key-1", "media-9"); err != nil {
+		t.Fatal(err)
+	}
+	got, err = db.GetUploadToken(ctx, "key-1")
+	if err != nil || !got.Completed || got.MediaID != "media-9" {
+		t.Fatalf("after complete: %+v err=%v", got, err)
+	}
+}

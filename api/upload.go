@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -63,9 +64,15 @@ func (s *Server) runVideoTask(ctx context.Context, task TaskRecord) error {
 	if err := s.tasks.UpdateProgress(task.ID, "获取上传凭证", maxFloat(task.Progress, 8), task.UploadedBytes, info.Size()); err != nil {
 		return err
 	}
-	token, cacheKey, err := s.getUploadToken(ctx, task, fileType)
+	token, tokenRecord, err := s.getUploadToken(ctx, task, fileType)
 	if err != nil {
 		return err
+	}
+	cacheKey := tokenRecord.CacheKey
+	if tokenRecord.Completed {
+		// A previous attempt already saved this upload on EMOS; only the
+		// local bookkeeping failed. Do not upload or save again.
+		return s.tasks.SetFileResult(task.ID, token.FileID, tokenRecord.MediaID)
 	}
 	if err := s.tasks.UpdateProgress(task.ID, "上传文件", maxFloat(task.Progress, 10), task.UploadedBytes, info.Size()); err != nil {
 		return err
@@ -92,11 +99,29 @@ func (s *Server) runVideoTask(ctx context.Context, task TaskRecord) error {
 	if err := s.tasks.UpdateProgress(task.ID, "保存上传结果", 97, info.Size(), info.Size()); err != nil {
 		return err
 	}
+	if tokenRecord.SaveAttempted {
+		// A previous SaveVideo call may have succeeded even though we never
+		// saw the response. Check EMOS first so retrying does not create a
+		// duplicate entry.
+		mediaID, found, err := s.findSavedMedia(ctx, task)
+		if err != nil {
+			return fmt.Errorf("check whether the previous save succeeded: %w", err)
+		}
+		if found {
+			if err := s.db.CompleteUploadToken(ctx, cacheKey, mediaID); err != nil {
+				return err
+			}
+			return s.tasks.SetFileResult(task.ID, token.FileID, mediaID)
+		}
+	}
+	if err := s.db.MarkSaveAttempted(ctx, cacheKey); err != nil {
+		return err
+	}
 	saveResult, err := s.emos.SaveVideo(ctx, task.ItemType, task.ItemID, token.FileID, metadata)
 	if err != nil {
 		return err
 	}
-	if err := s.db.CompleteUploadToken(ctx, cacheKey); err != nil {
+	if err := s.db.CompleteUploadToken(ctx, cacheKey, saveResult.MediaID); err != nil {
 		return err
 	}
 	if err := s.tasks.SetFileResult(task.ID, token.FileID, saveResult.MediaID); err != nil {
@@ -105,54 +130,80 @@ func (s *Server) runVideoTask(ctx context.Context, task TaskRecord) error {
 	return nil
 }
 
-func (s *Server) getUploadToken(ctx context.Context, task TaskRecord, fileType string) (UploadTokenResponse, string, error) {
+// findSavedMedia looks for a self-uploaded media with the same file size on
+// the target item, indicating an earlier SaveVideo already went through.
+func (s *Server) findSavedMedia(ctx context.Context, task TaskRecord) (string, bool, error) {
+	base, err := s.emos.GetVideoBase(ctx, task.ItemType, task.ItemID)
+	if err != nil {
+		return "", false, err
+	}
+	mediaID, found := matchSavedMedia(base.VideoMedias, task.FileSize)
+	return mediaID, found, nil
+}
+
+func matchSavedMedia(medias []VideoMedia, fileSize int64) (string, bool) {
+	for _, media := range medias {
+		if media.IsSelfUpload && media.MediaFileSize == fileSize {
+			return media.MediaID, true
+		}
+	}
+	return "", false
+}
+
+func (s *Server) getUploadToken(ctx context.Context, task TaskRecord, fileType string) (UploadTokenResponse, UploadTokenRecord, error) {
 	cacheKey := uploadCacheKey(
 		task.Path, task.FileSize, task.FileMtimeNS,
 		task.ItemType, task.ItemID, task.SeasonNumber, task.EpisodeNumber, task.Storage, task.ID,
 	)
+	previousSaveAttempted := false
 	if cached, err := s.db.GetUploadToken(ctx, cacheKey); err == nil {
+		previousSaveAttempted = cached.SaveAttempted && !cached.Completed
 		var response UploadTokenResponse
 		if json.Unmarshal([]byte(cached.RawJSON), &response) == nil &&
 			strings.TrimSpace(response.FileID) != "" &&
 			(cached.Completed || cached.MultipartCompleted || time.Now().Before(cached.ExpiresAt)) {
-			return response, cacheKey, nil
+			return response, cached, nil
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
-		return UploadTokenResponse{}, cacheKey, err
+		return UploadTokenResponse{}, UploadTokenRecord{CacheKey: cacheKey}, err
 	}
 	response, err := s.emos.GetUploadToken(ctx, task.FileName, fileType, task.FileSize, task.Storage)
 	if err != nil {
-		return UploadTokenResponse{}, cacheKey, err
+		return UploadTokenResponse{}, UploadTokenRecord{CacheKey: cacheKey}, err
 	}
 	raw, err := encodeJSON(response)
 	if err != nil {
-		return UploadTokenResponse{}, cacheKey, err
+		return UploadTokenResponse{}, UploadTokenRecord{CacheKey: cacheKey}, err
 	}
 	uploadURL := ""
 	switch response.Type {
 	case "google_drive":
 		var data GoogleDriveTokenData
 		if err := json.Unmarshal(response.Data, &data); err != nil || strings.TrimSpace(data.UploadURL) == "" {
-			return UploadTokenResponse{}, cacheKey, errors.New("google_drive upload_url is missing")
+			return UploadTokenResponse{}, UploadTokenRecord{CacheKey: cacheKey}, errors.New("google_drive upload_url is missing")
 		}
 		uploadURL = data.UploadURL
 	case "multipart":
 		var data MultipartTokenData
 		if err := json.Unmarshal(response.Data, &data); err != nil {
-			return UploadTokenResponse{}, cacheKey, fmt.Errorf("decode multipart token: %w", err)
+			return UploadTokenResponse{}, UploadTokenRecord{CacheKey: cacheKey}, fmt.Errorf("decode multipart token: %w", err)
 		}
 	default:
-		return UploadTokenResponse{}, cacheKey, fmt.Errorf("unsupported upload token type %q", response.Type)
+		return UploadTokenResponse{}, UploadTokenRecord{CacheKey: cacheKey}, fmt.Errorf("unsupported upload token type %q", response.Type)
 	}
-	if err := s.db.SaveUploadToken(ctx, UploadTokenRecord{
+	record := UploadTokenRecord{
 		CacheKey: cacheKey, Path: task.Path, FileSize: task.FileSize, Storage: task.Storage,
 		FileMtimeNS: task.FileMtimeNS,
 		TokenType:   response.Type, FileID: response.FileID, UploadURL: uploadURL, RawJSON: raw,
 		ExpiresAt: time.Now().Add(tokenLifetime),
-	}); err != nil {
-		return UploadTokenResponse{}, cacheKey, err
+		// Carry the flag over token refreshes: an earlier save may already
+		// have created the media entry under the old file ID.
+		SaveAttempted: previousSaveAttempted,
 	}
-	return response, cacheKey, nil
+	if err := s.db.SaveUploadToken(ctx, record); err != nil {
+		return UploadTokenResponse{}, UploadTokenRecord{CacheKey: cacheKey}, err
+	}
+	return response, record, nil
 }
 
 func (s *Server) uploadGoogleDrive(ctx context.Context, task TaskRecord, file *os.File, total int64, token UploadTokenResponse) error {
@@ -280,26 +331,6 @@ func (s *Server) uploadR2Multipart(ctx context.Context, task TaskRecord, file *o
 	if err := json.Unmarshal(token.Data, &data); err != nil {
 		return fmt.Errorf("decode multipart token: %w", err)
 	}
-	partSize := s.cfg.UploadChunkSizeBytes
-	if partSize <= 0 {
-		partSize = defaultMultipartPart
-	}
-	if data.MultipartSize.Min > 0 && partSize < data.MultipartSize.Min {
-		partSize = data.MultipartSize.Min
-	}
-	if data.MultipartSize.Max > 0 && partSize > data.MultipartSize.Max {
-		partSize = data.MultipartSize.Max
-	}
-	if partSize <= 0 {
-		partSize = defaultMultipartPart
-	}
-	partCount := int((total + partSize - 1) / partSize)
-	if partCount < 1 {
-		partCount = 1
-	}
-	if partCount > 1000 {
-		return fmt.Errorf("multipart file requires %d parts; maximum is 1000", partCount)
-	}
 	cacheKey := uploadCacheKey(
 		task.Path, task.FileSize, task.FileMtimeNS,
 		task.ItemType, task.ItemID, task.SeasonNumber, task.EpisodeNumber, task.Storage, task.ID,
@@ -314,32 +345,26 @@ func (s *Server) uploadR2Multipart(ctx context.Context, task TaskRecord, file *o
 	if cached.MultipartCompleted {
 		return s.tasks.UpdateProgress(task.ID, "合并分片", 94, total, total)
 	}
-	var presigns []MultipartPresign
-	if cached.PresignsJSON != "" {
-		_ = json.Unmarshal([]byte(cached.PresignsJSON), &presigns)
+
+	// Once an upload has started, its part size is fixed: completed parts were
+	// uploaded with that size, so a later config change must not alter it.
+	partSize, partCount := resolvePartSize(s.cfg.UploadChunkSizeBytes, total, data.MultipartSize.Min, data.MultipartSize.Max, cached.PartSize)
+	if partCount > maxMultipartParts {
+		return fmt.Errorf("multipart file requires %d parts; maximum is %d", partCount, maxMultipartParts)
 	}
-	if len(presigns) != partCount {
-		presigns, err = s.emos.GetMultipartPresigns(ctx, token.FileID, partCount)
-		if err != nil {
-			return err
-		}
-		raw, marshalErr := encodeJSON(presigns)
-		if marshalErr != nil {
-			return marshalErr
-		}
-		if err := s.db.SaveMultipartPresigns(ctx, cacheKey, raw); err != nil {
-			return err
-		}
-	}
-	presignIndexes := make(map[int]int, len(presigns))
-	for index, part := range presigns {
-		presignIndexes[part.Number] = index
+
+	cachedParts := decodeMultipartParts(cached.MultipartPartsJSON)
+	if cached.PartSize == 0 && len(cachedParts) > 0 {
+		// Legacy record without a stored part size: the completed parts may
+		// not match the current size, so re-upload them (same part numbers
+		// overwrite the old ones) instead of risking a corrupt merge.
+		cachedParts = nil
 	}
 	parts := make([]MultipartPart, partCount)
 	var uploaded atomic.Int64
-	for _, part := range decodeMultipartParts(cached.MultipartPartsJSON) {
-		index, ok := presignIndexes[part.Number]
-		if !ok || parts[index].ETag != "" || strings.TrimSpace(part.ETag) == "" {
+	for _, part := range cachedParts {
+		index := part.Number - 1
+		if index < 0 || index >= partCount || parts[index].ETag != "" || strings.TrimSpace(part.ETag) == "" {
 			continue
 		}
 		parts[index] = part
@@ -350,13 +375,155 @@ func (s *Server) uploadR2Multipart(ctx context.Context, task TaskRecord, file *o
 			return err
 		}
 	}
-	pendingParts := 0
-	for _, part := range parts {
+
+	var presigns []MultipartPresign
+	if cached.PresignsJSON != "" {
+		_ = json.Unmarshal([]byte(cached.PresignsJSON), &presigns)
+	}
+	presignsUsable := validatePresigns(presigns, partCount) == nil &&
+		!cached.PresignsExpiresAt.IsZero() &&
+		time.Now().Add(time.Minute).Before(cached.PresignsExpiresAt)
+	fetchPresigns := func() error {
+		fetched, err := s.emos.GetMultipartPresigns(ctx, token.FileID, partCount)
+		if err != nil {
+			return err
+		}
+		sort.Slice(fetched, func(i, j int) bool { return fetched[i].Number < fetched[j].Number })
+		if err := validatePresigns(fetched, partCount); err != nil {
+			return err
+		}
+		raw, err := encodeJSON(fetched)
+		if err != nil {
+			return err
+		}
+		if err := s.db.SaveMultipartPresigns(ctx, cacheKey, raw, partSize, presignExpiry(fetched, time.Now())); err != nil {
+			return err
+		}
+		presigns = fetched
+		return nil
+	}
+
+	pendingParts := func() int {
+		pending := 0
+		for _, part := range parts {
+			if part.ETag == "" {
+				pending++
+			}
+		}
+		return pending
+	}
+
+	// One refresh round: if presigned URLs turn out to be expired (HTTP 403),
+	// fetch fresh ones and retry the remaining parts instead of failing.
+	for round := 0; pendingParts() > 0; round++ {
+		if round == 0 && presignsUsable {
+			sort.Slice(presigns, func(i, j int) bool { return presigns[i].Number < presigns[j].Number })
+		} else if err := fetchPresigns(); err != nil {
+			return err
+		}
+		err := s.uploadPendingParts(ctx, task, file, total, partSize, presigns, parts, cacheKey, &uploaded)
+		if err == nil {
+			break
+		}
+		if round == 0 && isForbidden(err) && ctx.Err() == nil {
+			_ = s.db.ExpireMultipartPresigns(ctx, cacheKey)
+			continue
+		}
+		return err
+	}
+
+	for index, part := range parts {
 		if part.ETag == "" {
-			pendingParts++
+			return fmt.Errorf("multipart part %d is incomplete", index+1)
 		}
 	}
-	client := s.uploadClient
+	sort.Slice(parts, func(i, j int) bool { return parts[i].Number < parts[j].Number })
+	if err := s.tasks.UpdateProgress(task.ID, "合并分片", 94, total, total); err != nil {
+		return err
+	}
+	if err := s.emos.CompleteMultipart(ctx, token.FileID, parts); err != nil {
+		return err
+	}
+	return s.db.MarkMultipartCompleted(ctx, cacheKey)
+}
+
+const maxMultipartParts = 1000
+
+// resolvePartSize picks the part size for a multipart upload. A size stored
+// from an earlier attempt wins so resumed uploads stay consistent; otherwise
+// the configured size is clamped to the server limits and grown when needed
+// to stay within the part-count limit.
+func resolvePartSize(configured, total, minSize, maxSize, cachedPartSize int64) (int64, int) {
+	if cachedPartSize > 0 {
+		return cachedPartSize, partCountFor(total, cachedPartSize)
+	}
+	partSize := configured
+	if partSize <= 0 {
+		partSize = defaultMultipartPart
+	}
+	if minSize > 0 && partSize < minSize {
+		partSize = minSize
+	}
+	if maxSize > 0 && partSize > maxSize {
+		partSize = maxSize
+	}
+	if partSize <= 0 {
+		partSize = defaultMultipartPart
+	}
+	if partCountFor(total, partSize) > maxMultipartParts {
+		partSize = (total + maxMultipartParts - 1) / maxMultipartParts
+	}
+	return partSize, partCountFor(total, partSize)
+}
+
+func partCountFor(total, partSize int64) int {
+	count := int((total + partSize - 1) / partSize)
+	if count < 1 {
+		count = 1
+	}
+	return count
+}
+
+func validatePresigns(presigns []MultipartPresign, partCount int) error {
+	if len(presigns) != partCount {
+		return fmt.Errorf("expected %d presigns, got %d", partCount, len(presigns))
+	}
+	seen := make(map[int]bool, partCount)
+	for _, part := range presigns {
+		if part.Number < 1 || part.Number > partCount || seen[part.Number] {
+			return fmt.Errorf("invalid presign part number %d", part.Number)
+		}
+		if strings.TrimSpace(part.UploadURL) == "" {
+			return fmt.Errorf("presign for part %d has no upload URL", part.Number)
+		}
+		seen[part.Number] = true
+	}
+	return nil
+}
+
+// presignExpiry estimates when presigned URLs stop working. S3-style URLs
+// carry X-Amz-Expires (seconds from signing); without it, assume a
+// conservative lifetime so stale URLs get refreshed on resume.
+func presignExpiry(presigns []MultipartPresign, fetchedAt time.Time) time.Time {
+	for _, part := range presigns {
+		parsed, err := url.Parse(part.UploadURL)
+		if err != nil {
+			continue
+		}
+		if seconds, err := strconv.ParseInt(parsed.Query().Get("X-Amz-Expires"), 10, 64); err == nil && seconds > 0 {
+			return fetchedAt.Add(time.Duration(seconds)*time.Second - 2*time.Minute)
+		}
+	}
+	return fetchedAt.Add(50 * time.Minute)
+}
+
+func (s *Server) uploadPendingParts(ctx context.Context, task TaskRecord, file *os.File, total, partSize int64, presigns []MultipartPresign, parts []MultipartPart, cacheKey string, uploaded *atomic.Int64) error {
+	pending := 0
+	for _, part := range parts {
+		if part.ETag == "" {
+			pending++
+		}
+	}
 	uploadCtx, cancelUploads := context.WithCancel(ctx)
 	defer cancelUploads()
 	jobs := make(chan int)
@@ -364,8 +531,8 @@ func (s *Server) uploadR2Multipart(ctx context.Context, task TaskRecord, file *o
 	var partsMu sync.Mutex
 	var wg sync.WaitGroup
 	workers := s.cfg.UploadConcurrency
-	if workers > pendingParts {
-		workers = pendingParts
+	if workers > pending {
+		workers = pending
 	}
 	for worker := 0; worker < workers; worker++ {
 		wg.Add(1)
@@ -374,11 +541,8 @@ func (s *Server) uploadR2Multipart(ctx context.Context, task TaskRecord, file *o
 			for index := range jobs {
 				part := presigns[index]
 				offset := int64(index) * partSize
-				length := partSize
-				if remaining := total - offset; remaining < length {
-					length = remaining
-				}
-				etag, uploadErr := uploadMultipartPart(uploadCtx, client, part.UploadURL, file, offset, length, s.cfg.UploadRetryMax, func(delta int64) {
+				length := multipartPartLength(index, partSize, total)
+				etag, uploadErr := uploadMultipartPart(uploadCtx, s.uploadClient, part.UploadURL, file, offset, length, s.cfg.UploadRetryMax, func(delta int64) {
 					current := uploaded.Add(delta)
 					_ = s.tasks.UpdateProgress(task.ID, "上传分片", uploadProgress(current, total), current, total)
 				})
@@ -438,20 +602,20 @@ func (s *Server) uploadR2Multipart(ctx context.Context, task TaskRecord, file *o
 	case err := <-errCh:
 		return err
 	default:
+		return nil
 	}
-	for index, part := range parts {
-		if part.ETag == "" {
-			return fmt.Errorf("multipart part %d is incomplete", presigns[index].Number)
-		}
-	}
-	sort.Slice(parts, func(i, j int) bool { return parts[i].Number < parts[j].Number })
-	if err := s.tasks.UpdateProgress(task.ID, "合并分片", 94, total, total); err != nil {
-		return err
-	}
-	if err := s.emos.CompleteMultipart(ctx, token.FileID, parts); err != nil {
-		return err
-	}
-	return s.db.MarkMultipartCompleted(ctx, cacheKey)
+}
+
+type httpStatusError struct {
+	status  int
+	message string
+}
+
+func (e *httpStatusError) Error() string { return e.message }
+
+func isForbidden(err error) bool {
+	var statusErr *httpStatusError
+	return errors.As(err, &statusErr) && statusErr.status == http.StatusForbidden
 }
 
 func multipartPartLength(index int, partSize, total int64) int64 {
@@ -517,7 +681,7 @@ func uploadMultipartPart(ctx context.Context, client *http.Client, uploadURL str
 				}
 				return etag, nil
 			}
-			lastErr = fmt.Errorf("multipart upload returned HTTP %d", response.StatusCode)
+			lastErr = &httpStatusError{status: response.StatusCode, message: fmt.Sprintf("multipart upload returned HTTP %d", response.StatusCode)}
 		} else {
 			lastErr = err
 		}
