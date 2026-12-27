@@ -397,6 +397,24 @@ func (d *Database) UpdateTask(ctx context.Context, task TaskRecord) error {
 	return nil
 }
 
+// UpdateTaskProgress updates only the progress columns. It runs frequently
+// during uploads, so it avoids rewriting the whole task row (including the
+// ffprobe metadata) on every tick. Negative byte counts keep the old value.
+func (d *Database) UpdateTaskProgress(ctx context.Context, id, stage string, progress float64, uploadedBytes, totalBytes int64) error {
+	_, err := d.sql.ExecContext(ctx, `
+		UPDATE tasks SET
+			stage = ?,
+			progress = ?,
+			uploaded_bytes = CASE WHEN ? >= 0 THEN ? ELSE uploaded_bytes END,
+			total_bytes = CASE WHEN ? > 0 THEN ? ELSE total_bytes END,
+			updated_at = ?
+		WHERE id = ?
+	`, stage, clampFloat(progress, 0, 100),
+		uploadedBytes, uploadedBytes, totalBytes, totalBytes,
+		formatTime(time.Now()), id)
+	return err
+}
+
 func (d *Database) DeleteTask(ctx context.Context, id string) error {
 	tx, err := d.sql.BeginTx(ctx, nil)
 	if err != nil {

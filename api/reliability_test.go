@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -364,5 +365,105 @@ func TestSaveAttemptedAndCompletionRoundTrip(t *testing.T) {
 	got, err = db.GetUploadToken(ctx, "key-1")
 	if err != nil || !got.Completed || got.MediaID != "media-9" {
 		t.Fatalf("after complete: %+v err=%v", got, err)
+	}
+}
+
+func TestHealthEndpoint(t *testing.T) {
+	server := &Server{cfg: Config{Version: "v-test"}}
+	recorder := httptest.NewRecorder()
+	server.handleHealth(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("health status = %d", recorder.Code)
+	}
+	if body := recorder.Body.String(); body == "" || !containsAll(body, `"status":"ok"`, `"version":"v-test"`) {
+		t.Fatalf("unexpected health body: %s", body)
+	}
+}
+
+func containsAll(value string, parts ...string) bool {
+	for _, part := range parts {
+		if !strings.Contains(value, part) {
+			return false
+		}
+	}
+	return true
+}
+
+func TestBatchCreateValidatesBeforeCreating(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	videoPath := filepath.Join(root, "a.mkv")
+	if err := os.WriteFile(videoPath, []byte("fake video"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ffprobe := filepath.Join(root, "ffprobe")
+	script := "#!/bin/sh\ncat <<'JSON'\n{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"width\":1920,\"height\":1080}],\"format\":{\"duration\":\"60.0\"}}\nJSON\n"
+	if err := os.WriteFile(ffprobe, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := OpenDatabase(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	server := &Server{
+		db:  db,
+		cfg: Config{VideoRoot: root, FFprobePath: ffprobe, EMOSFileStorage: []string{"zn_r2_upload"}, TaskConcurrency: 1},
+	}
+	server.tasks = NewTaskManager(server)
+	defer server.tasks.Close()
+
+	body := `{"tasks":[
+		{"path":"` + videoPath + `","item_type":"vl","item_id":1,"file_storage":"zn_r2_upload"},
+		{"path":"` + videoPath + `","item_type":"bogus","item_id":2,"file_storage":"zn_r2_upload"}
+	]}`
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/api/upload/tasks/batch", strings.NewReader(body))
+	server.handleCreateBatchTasks(recorder, request)
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("batch status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	_, total, err := db.ListTasksPage(ctx, 20, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 0 {
+		t.Fatalf("invalid batch created %d tasks, want 0", total)
+	}
+}
+
+func TestUpdateProgressThrottlesAndWritesColumns(t *testing.T) {
+	ctx := context.Background()
+	db, err := OpenDatabase(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	task := testTask("task-progress", "/videos/a.mkv")
+	if _, _, err := db.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{db: db, cfg: Config{TaskConcurrency: 1}}
+	manager := NewTaskManager(server)
+	defer manager.Close()
+
+	if err := manager.UpdateProgress(task.ID, "上传分片", 50, 50, 100); err != nil {
+		t.Fatal(err)
+	}
+	// Same stage within a second: throttled, stored value unchanged.
+	if err := manager.UpdateProgress(task.ID, "上传分片", 60, 60, 100); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.GetTask(ctx, task.ID)
+	if err != nil || got.UploadedBytes != 50 {
+		t.Fatalf("throttled progress = %d, err = %v", got.UploadedBytes, err)
+	}
+	// Stage change always writes.
+	if err := manager.UpdateProgress(task.ID, "合并分片", 94, 100, 100); err != nil {
+		t.Fatal(err)
+	}
+	got, err = db.GetTask(ctx, task.ID)
+	if err != nil || got.Stage != "合并分片" || got.UploadedBytes != 100 {
+		t.Fatalf("stage-change progress = %+v, err = %v", got, err)
 	}
 }

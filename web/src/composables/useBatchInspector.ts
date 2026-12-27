@@ -499,50 +499,38 @@ export function useBatchInspector(directory: Ref<DirectorySelection | null>) {
     error.value = ''
     const pending = matchedAssignments.value.filter((assignment) => assignment.probe?.valid && !assignment.baseLoading)
     createTaskProgress.value = { completed: 0, total: pending.length }
-    let cursor = 0
-    let created = 0
-    const worker = async () => {
-      while (cursor < pending.length) {
-        const assignment = pending[cursor]
-        cursor += 1
-        if (!assignment?.target) {
-          continue
-        }
-        if (assignment.baseInfo?.video_medias.some((media) => media.media_file_size === assignment.file.size) && !assignment.duplicateConfirmed) {
-          assignment.error = '存在相同大小的已有资源，请确认后再创建'
-          continue
-        }
-        try {
-          await api
-            .post('api/upload/tasks', {
-              json: {
-                path: assignment.file.path,
-                task_type: 'video',
-                item_type: assignment.target.item_type,
-                item_id: assignment.target.item_id,
-                season_number: assignment.target.season_number,
-                episode_number: assignment.target.episode_number,
-                video_title: assignment.target.video_title,
-                file_storage: assignment.storageType,
-                generate_sprites: false,
-              },
-            })
-            .json<{ task_id: string }>()
-          assignment.status = 'queued'
-          assignment.error = ''
-          created += 1
-        } catch (requestError) {
-          assignment.status = 'error'
-          assignment.error = await errorMessage(requestError)
-        } finally {
-          createTaskProgress.value.completed += 1
-        }
-      }
-    }
     try {
-      await Promise.all(Array.from({ length: Math.min(3, pending.length) }, () => worker()))
-      notice.value = created === pending.length ? `已创建 ${created} 个上传任务` : `已创建 ${created} 个上传任务，${pending.length - created} 个失败`
+      // One batch request: the server validates everything first and creates
+      // either all tasks or none.
+      await api
+        .post('api/upload/tasks/batch', {
+          json: {
+            tasks: pending.map((assignment) => ({
+              path: assignment.file.path,
+              item_type: assignment.target?.item_type,
+              item_id: assignment.target?.item_id,
+              season_number: assignment.target?.season_number ?? 0,
+              episode_number: assignment.target?.episode_number ?? 0,
+              video_title: assignment.target?.video_title,
+              file_storage: assignment.storageType,
+            })),
+          },
+        })
+        .json<Array<{ task_id: string }>>()
+      pending.forEach((assignment) => {
+        assignment.status = 'queued'
+        assignment.error = ''
+      })
+      notice.value = `已创建 ${pending.length} 个上传任务`
+    } catch (requestError) {
+      const message = await errorMessage(requestError)
+      pending.forEach((assignment) => {
+        assignment.status = 'error'
+        assignment.error = message
+      })
+      error.value = message
     } finally {
+      createTaskProgress.value.completed = pending.length
       createTaskBusy.value = false
     }
   }
