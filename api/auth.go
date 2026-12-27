@@ -3,6 +3,7 @@ package api
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
@@ -143,6 +144,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	if retryAfter > 0 {
+		slog.Warn("login blocked after repeated failures", "client", clientIP(r))
 		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
 		writeError(w, http.StatusTooManyRequests, "too many failed login attempts; try again later")
 		return false

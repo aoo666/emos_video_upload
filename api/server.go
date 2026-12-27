@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -107,7 +108,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("server started successfully: http://%s/\n", s.httpServer.Addr)
+	slog.Info("server started", "addr", s.httpServer.Addr, "version", s.cfg.Version)
 
 	serverErr := make(chan error, 1)
 	go func() {
@@ -141,12 +142,23 @@ func (s *Server) Close() {
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", s.handleHealth)
 	mux.HandleFunc("/api/auth/login", s.handleLogin)
 	mux.HandleFunc("/api/auth/logout", s.handleLogout)
 	mux.HandleFunc("/api/auth/status", s.handleAuthStatus)
 	mux.Handle("/api/", s.authMiddleware(http.HandlerFunc(s.handleAPI)))
 	mux.HandleFunc("/", s.handleStatic)
 	return mux
+}
+
+// handleHealth is intentionally unauthenticated for container/systemd probes;
+// it reveals nothing beyond liveness and the build version.
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": s.cfg.Version})
 }
 
 func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
@@ -247,31 +259,58 @@ func (s *Server) handleCreateBatchTasks(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "tasks must contain 1 to 200 items")
 		return
 	}
-	result := make([]taskResponse, 0, len(input.Tasks))
-	for _, item := range input.Tasks {
+
+	// Phase 1: validate and probe everything before creating any task, so a
+	// bad item cannot leave a half-created batch behind.
+	type itemError struct {
+		Index int    `json:"index"`
+		Error string `json:"error"`
+	}
+	prepared := make([]TaskRecord, 0, len(input.Tasks))
+	var itemErrors []itemError
+	for index, item := range input.Tasks {
 		path, info, err := s.resolveVideoFile(item.Path)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
+			itemErrors = append(itemErrors, itemError{index, err.Error()})
+			continue
 		}
 		if item.ItemType != "vl" && item.ItemType != "ve" || item.ItemID <= 0 || !s.cfg.SupportsFileStorage(item.FileStorage) {
-			writeError(w, http.StatusBadRequest, "invalid batch task target")
-			return
+			itemErrors = append(itemErrors, itemError{index, "invalid batch task target"})
+			continue
 		}
 		if item.ItemType == "ve" && !validTVTaskNumbers(item.SeasonNumber, item.EpisodeNumber) {
-			writeError(w, http.StatusBadRequest, "season_number must be non-negative and episode_number must be positive for TV tasks")
-			return
+			itemErrors = append(itemErrors, itemError{index, "season_number must be non-negative and episode_number must be positive for TV tasks"})
+			continue
 		}
 		probe, metadata, err := s.probeCached(r.Context(), path, info)
 		if err != nil || !probe.Valid {
-			writeError(w, http.StatusUnprocessableEntity, probe.Error)
-			return
+			message := probe.Error
+			if message == "" && err != nil {
+				message = err.Error()
+			}
+			itemErrors = append(itemErrors, itemError{index, message})
+			continue
 		}
 		now := time.Now().UTC()
-		task := TaskRecord{ID: newID(), Kind: "video", Path: path, FileName: info.Name(), FileSize: info.Size(), FileMtimeNS: info.ModTime().UnixNano(), ItemType: item.ItemType, ItemID: item.ItemID, SeasonNumber: item.SeasonNumber, EpisodeNumber: item.EpisodeNumber, VideoTitle: strings.TrimSpace(item.VideoTitle), Storage: item.FileStorage, Status: "queued", Stage: "等待处理", TotalBytes: info.Size(), ProbeMetadata: metadata, CreatedAt: now, UpdatedAt: now}
+		prepared = append(prepared, TaskRecord{ID: newID(), Kind: "video", Path: path, FileName: info.Name(), FileSize: info.Size(), FileMtimeNS: info.ModTime().UnixNano(), ItemType: item.ItemType, ItemID: item.ItemID, SeasonNumber: item.SeasonNumber, EpisodeNumber: item.EpisodeNumber, VideoTitle: strings.TrimSpace(item.VideoTitle), Storage: item.FileStorage, Status: "queued", Stage: "等待处理", TotalBytes: info.Size(), ProbeMetadata: metadata, CreatedAt: now, UpdatedAt: now})
+	}
+	if len(itemErrors) > 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":  "batch contains invalid items; no tasks were created",
+			"errors": itemErrors,
+		})
+		return
+	}
+
+	// Phase 2: create and start all tasks.
+	result := make([]taskResponse, 0, len(prepared))
+	for _, task := range prepared {
 		created, inserted, err := s.db.CreateTask(r.Context(), task)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error":   err.Error(),
+				"created": result,
+			})
 			return
 		}
 		if inserted {
@@ -630,6 +669,15 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, err := fs.Stat(s.static, path); err != nil {
 		path = "index.html"
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	if strings.HasPrefix(path, "assets/") {
+		// Vite asset filenames contain a content hash.
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "no-cache")
 	}
 	request := r.Clone(r.Context())
 	if path == "index.html" {

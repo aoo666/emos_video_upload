@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 )
@@ -62,16 +63,25 @@ type TaskManager struct {
 	wg     sync.WaitGroup
 	close  sync.Once
 	closed bool
+
+	progressMu   sync.Mutex
+	lastProgress map[string]progressMark
+}
+
+type progressMark struct {
+	stage string
+	at    time.Time
 }
 
 func NewTaskManager(server *Server) *TaskManager {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &TaskManager{
-		server: server,
-		ctx:    ctx,
-		cancel: cancel,
-		sem:    make(chan struct{}, server.cfg.TaskConcurrency),
-		active: map[string]*activeTask{},
+		server:       server,
+		ctx:          ctx,
+		cancel:       cancel,
+		sem:          make(chan struct{}, server.cfg.TaskConcurrency),
+		active:       map[string]*activeTask{},
+		lastProgress: map[string]progressMark{},
 	}
 }
 
@@ -217,6 +227,9 @@ func (m *TaskManager) run(id string, active *activeTask) {
 	defer m.wg.Done()
 	defer close(active.done)
 	defer func() {
+		m.progressMu.Lock()
+		delete(m.lastProgress, id)
+		m.progressMu.Unlock()
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if m.active[id] == active {
@@ -264,12 +277,14 @@ func (m *TaskManager) run(id string, active *activeTask) {
 		return
 	}
 
+	slog.Info("task started", "task_id", id, "kind", task.Kind, "file", task.FileName)
 	runErr := m.runTask(active.ctx, task)
 	if active.ctx.Err() != nil {
 		m.finishCanceled(id, active)
 		return
 	}
 	if runErr != nil {
+		slog.Error("task failed", "task_id", id, "error", runErr)
 		_ = m.update(id, func(current *TaskRecord) {
 			if current.Status != "running" {
 				return
@@ -281,6 +296,7 @@ func (m *TaskManager) run(id string, active *activeTask) {
 		})
 		return
 	}
+	slog.Info("task completed", "task_id", id)
 	_ = m.update(id, func(current *TaskRecord) {
 		if current.Status != "running" {
 			return
@@ -295,6 +311,7 @@ func (m *TaskManager) run(id string, active *activeTask) {
 func (m *TaskManager) finishCanceled(id string, active *activeTask) {
 	switch active.requestedAction() {
 	case taskCancelPause:
+		slog.Info("task paused", "task_id", id)
 		_ = m.update(id, func(current *TaskRecord) {
 			if current.Status == "success" {
 				return
@@ -332,17 +349,20 @@ func (m *TaskManager) update(id string, mutate func(*TaskRecord)) error {
 	return m.server.db.UpdateTask(m.ctx, task)
 }
 
+// UpdateProgress persists upload progress at most once per second per task
+// (stage changes and near-complete updates always go through), so parallel
+// multipart uploads do not saturate the single SQLite connection.
 func (m *TaskManager) UpdateProgress(id, stage string, progress float64, uploadedBytes, totalBytes int64) error {
-	return m.update(id, func(task *TaskRecord) {
-		task.Stage = stage
-		task.Progress = clampFloat(progress, 0, 100)
-		if uploadedBytes >= 0 {
-			task.UploadedBytes = uploadedBytes
-		}
-		if totalBytes > 0 {
-			task.TotalBytes = totalBytes
-		}
-	})
+	now := time.Now()
+	m.progressMu.Lock()
+	last, seen := m.lastProgress[id]
+	if seen && last.stage == stage && progress < 94 && now.Sub(last.at) < time.Second {
+		m.progressMu.Unlock()
+		return nil
+	}
+	m.lastProgress[id] = progressMark{stage: stage, at: now}
+	m.progressMu.Unlock()
+	return m.server.db.UpdateTaskProgress(m.ctx, id, stage, progress, uploadedBytes, totalBytes)
 }
 
 func (m *TaskManager) SetFileResult(id, fileID, mediaID string) error {

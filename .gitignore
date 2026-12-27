@@ -8,7 +8,6 @@ dbdata
 
 web/dist/
 web/node_modules/
-web/pnpm-lock.yaml
 web/*.d.ts
 
 .env
