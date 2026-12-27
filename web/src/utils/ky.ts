@@ -1,5 +1,4 @@
 import ky, { HTTPError } from 'ky'
-import signStore from '@/stores/sign'
 
 export { ky }
 
@@ -10,10 +9,8 @@ const instance = ky.create({
   hooks: {
     beforeRequest: [
       (request) => {
-        const authorization = signStore().authorization()
-        if (authorization && !request.headers.has('Authorization')) {
-          request.headers.set('Authorization', authorization)
-        }
+        // Required by the server for cookie-authenticated writes (CSRF guard).
+        request.headers.set('X-Requested-With', 'XMLHttpRequest')
       },
     ],
   },

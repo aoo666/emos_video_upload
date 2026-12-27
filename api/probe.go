@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -26,6 +27,8 @@ func probeVideo(ctx context.Context, ffprobePath, path string) (ProbeResult, str
 	output, err := command.Output()
 	if err != nil {
 		message := strings.TrimSpace(stderr.String())
+		// ffprobe echoes the full path; only the file name may leave the server.
+		message = strings.ReplaceAll(message, path, filepath.Base(path))
 		if message == "" {
 			message = err.Error()
 		}
@@ -66,8 +69,13 @@ func summarizeProbe(metadata map[string]any) ProbeSummary {
 		}
 		switch streamString(stream, "codec_type") {
 		case "video":
+			if isAttachedPicture(stream) {
+				// Embedded cover art is a video stream to ffprobe but must
+				// not be mistaken for the actual video.
+				continue
+			}
 			videoStreams++
-			if video == nil {
+			if video == nil || streamArea(stream) > streamArea(video) {
 				video = stream
 			}
 		case "audio":
@@ -95,6 +103,15 @@ func summarizeProbe(metadata map[string]any) ProbeSummary {
 		VideoStreams: videoStreams,
 		AudioStreams: audioStreams,
 	}
+}
+
+func isAttachedPicture(stream map[string]any) bool {
+	disposition, _ := stream["disposition"].(map[string]any)
+	return firstFloat(disposition, "attached_pic") != 0
+}
+
+func streamArea(stream map[string]any) float64 {
+	return firstFloat(stream, "width") * firstFloat(stream, "height")
 }
 
 func dynamicRange(video map[string]any) string {
