@@ -39,7 +39,28 @@ tmux new -s emos_video_upload
 ./linux_amd64 server
 ```
 
+## Docker 部署
+
+```bash
+cp .env.example .env   # 修改 PASSWORD、EMOS_TOKEN
+# 修改 docker-compose.yml 里的视频目录挂载路径
+docker compose up -d --build
+```
+
+## systemd 部署
+
+参考 `deploy/emos-video-upload.service`，把程序与 `.env` 放到 `/opt/emos_video_upload` 后启用。
+
+## 从源码构建
+
+```bash
+./build.sh                 # linux/amd64
+GOARCH=arm64 ./build.sh    # linux/arm64
+```
+
+构建产物旁会生成 `.sha256` 校验文件。
+
 ## 其他
 
-如果任务遇到问题 可以删除 `dbdata` 目录后重新运行程序
+数据库结构升级会自动迁移，不需要删除 `dbdata`。雪碧图功能需要另外安装 Forge 并设置 `EMOS_FORGE_PATH`。
 

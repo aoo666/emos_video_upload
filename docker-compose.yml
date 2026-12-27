@@ -1,0 +1,17 @@
+services:
+  emos-video-upload:
+    build: .
+    container_name: emos-video-upload
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Inside the container the app must listen on all interfaces and read
+      # videos from the mounted directory.
+      SERVER_HOST: 0.0.0.0
+      VIDEO_ROOT: /videos
+      FFPROBE_PATH: /usr/bin/ffprobe
+    ports:
+      - "8004:8004"
+    volumes:
+      - ./dbdata:/data/dbdata
+      - /path/to/your/videos:/videos:ro

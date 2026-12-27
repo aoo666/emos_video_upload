@@ -38,7 +38,7 @@ function episodeKey(seasonNumber: number, episodeNumber: number) {
 }
 
 function parseEpisode(name: string) {
-  const seasonEpisode = name.match(/S(\d{1,2})\s*E(\d{1,3})/i)
+  const seasonEpisode = name.match(/S(\d{1,2})\s*EP?(\d{1,3})/i)
   if (seasonEpisode) {
     const seasonNumber = Number(seasonEpisode[1])
     const episodeNumber = Number(seasonEpisode[2])
@@ -48,13 +48,25 @@ function parseEpisode(name: string) {
       hint: `S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`,
     }
   }
-  const episode = name.match(/E(\d{1,3})/i)
-  if (episode) {
-    const episodeNumber = Number(episode[1])
-    return {
-      seasonNumber: null,
-      episodeNumber,
-      hint: `E${String(episodeNumber).padStart(2, '0')}`,
+  // EP01, E01, 第01集/话, [01], and " - 01" style names.
+  const patterns = [
+    /EP(\d{1,3})/i,
+    /第\s*(\d{1,3})\s*[集话話]/,
+    /\[(\d{1,3})\]/,
+    /\s-\s(\d{1,3})(?:\s|\.|$)/,
+    /E(\d{1,3})/i,
+  ]
+  for (const pattern of patterns) {
+    const episode = name.match(pattern)
+    if (episode) {
+      const episodeNumber = Number(episode[1])
+      if (episodeNumber > 0) {
+        return {
+          seasonNumber: null,
+          episodeNumber,
+          hint: `E${String(episodeNumber).padStart(2, '0')}`,
+        }
+      }
     }
   }
   return {
