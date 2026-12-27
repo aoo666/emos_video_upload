@@ -240,7 +240,7 @@
               <div v-else class="border-b border-[#e4ecef] px-1 py-3.5">
                 <div class="mb-2 flex min-w-0 items-baseline gap-2">
                   <strong class="truncate text-[13px] text-[#304650]">{{ item.title }}</strong>
-                  <small class="shrink-0 text-[11px] text-[#8e9da5]">todb_id {{ item.todb_id }} · {{ item.seasons?.length ?? 0 }} 季</small>
+                  <small class="shrink-0 text-[11px] text-[#8e9da5]">todb_id {{ item.todb_id }}<span v-if="item.date_air"> · {{ item.date_air.slice(0, 4) }}</span> · {{ item.seasons?.length ?? 0 }} 季</small>
                 </div>
                 <div v-for="season in item.seasons ?? []" :key="season.item_id" class="mt-1.5 border-t border-[#e6edef] first:mt-0">
                   <button

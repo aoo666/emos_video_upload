@@ -213,7 +213,7 @@
             <div v-else class="border-b border-[#e4ecef] px-1 py-3.5">
               <div class="mb-[11px] flex items-baseline gap-[9px]">
                 <strong class="text-[13px] text-[#304650]">{{ item.title }}</strong>
-                <small class="text-[11px] text-[#8e9da5]">todb_id {{ item.todb_id }} · {{ item.seasons?.length ?? 0 }} 季</small>
+                <small class="text-[11px] text-[#8e9da5]">todb_id {{ item.todb_id }}<span v-if="item.date_air"> · {{ item.date_air.slice(0, 4) }}</span> · {{ item.seasons?.length ?? 0 }} 季</small>
               </div>
               <div class="flex items-center justify-between gap-3 text-xs text-muted">
                 <span>{{ item.seasons?.reduce((total, season) => total + season.episodes.length, 0) ?? 0 }} 集</span>
