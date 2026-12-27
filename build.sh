@@ -15,8 +15,8 @@ if [[ -z "${GIT_VERSION:-}" ]]; then
     GIT_VERSION="${GIT_VERSION:-dev}"
 fi
 
-export GOOS=linux
-export GOARCH=amd64
+export GOOS="${GOOS:-linux}"
+export GOARCH="${GOARCH:-amd64}"
 export CGO_ENABLED=0
 export TMPDIR="${TMPDIR:-$ROOT_DIR/tmp/go-tmp}"
 export GOTMPDIR="${GOTMPDIR:-$ROOT_DIR/tmp/go-tmp}"
@@ -47,3 +47,6 @@ go build \
     "$ROOT_DIR"
 
 file "$OUTPUT_PATH" 2>/dev/null || true
+if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$(dirname "$OUTPUT_PATH")" && sha256sum "$(basename "$OUTPUT_PATH")" > "$(basename "$OUTPUT_PATH").sha256")
+fi

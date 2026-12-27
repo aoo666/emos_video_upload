@@ -653,6 +653,11 @@ func (s *Server) handleTaskDelete(w http.ResponseWriter, r *http.Request) {
 		writeInternalError(w, err)
 		return
 	}
+	// Remove any Forge sprite output for the deleted task.
+	forgeDir := filepath.Join(s.cfg.WorkingDir, "dbdata", "forge", id)
+	if err := os.RemoveAll(forgeDir); err != nil {
+		slog.Warn("remove forge output failed", "task_id", id, "error", err)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

@@ -1,0 +1,9 @@
+.git
+.github
+dbdata
+tmp
+web/node_modules
+web/dist
+emos-video-upload
+*.sha256
+.env

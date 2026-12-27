@@ -1,0 +1,21 @@
+[Unit]
+Description=EMOS video upload
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=emos
+Group=emos
+WorkingDirectory=/opt/emos_video_upload
+EnvironmentFile=/opt/emos_video_upload/.env
+ExecStart=/opt/emos_video_upload/emos-video-upload server
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/emos_video_upload/dbdata
+
+[Install]
+WantedBy=multi-user.target
