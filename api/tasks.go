@@ -32,6 +32,9 @@ type activeTask struct {
 
 	mu     sync.Mutex
 	action taskCancelAction
+	// restart is set when Start is called while this run is finishing (for
+	// example an immediate retry after failure). Guarded by TaskManager.mu.
+	restart bool
 }
 
 func (t *activeTask) request(action taskCancelAction) {
@@ -91,15 +94,25 @@ func (m *TaskManager) Start(id string) error {
 	if m.closed {
 		return errTaskClosed
 	}
-	if _, exists := m.active[id]; exists {
+	if active, exists := m.active[id]; exists {
+		// The previous run may already have recorded its final status and be
+		// about to exit. Mark it so cleanup starts a fresh run instead of
+		// leaving the re-queued task stuck in "queued" forever.
+		active.restart = true
 		return nil
 	}
+	m.startLocked(id)
+	return nil
+}
+
+// startLocked launches a run for id. The caller must hold m.mu and must have
+// checked that no run for id is active.
+func (m *TaskManager) startLocked(id string) {
 	taskCtx, cancel := context.WithCancel(m.ctx)
 	active := &activeTask{ctx: taskCtx, cancel: cancel, done: make(chan struct{})}
 	m.active[id] = active
 	m.wg.Add(1)
 	go m.run(id, active)
-	return nil
 }
 
 func (m *TaskManager) Retry(ctx context.Context, id string) (TaskRecord, error) {
@@ -205,10 +218,17 @@ func (m *TaskManager) run(id string, active *activeTask) {
 	defer close(active.done)
 	defer func() {
 		m.mu.Lock()
+		defer m.mu.Unlock()
 		if m.active[id] == active {
 			delete(m.active, id)
 		}
-		m.mu.Unlock()
+		if !active.restart || m.closed || active.requestedAction() == taskCancelDelete {
+			return
+		}
+		task, err := m.server.db.GetTask(m.ctx, id)
+		if err == nil && task.Status == "queued" {
+			m.startLocked(id)
+		}
 	}()
 	select {
 	case m.sem <- struct{}{}:

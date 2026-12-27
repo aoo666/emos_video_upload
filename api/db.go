@@ -349,22 +349,34 @@ func (d *Database) DeleteTask(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	var path, storage string
+	var fileSize, fileMtimeNS int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT path, file_size, file_mtime_ns, storage FROM tasks WHERE id = ?
+	`, id).Scan(&path, &fileSize, &fileMtimeNS, &storage)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, id); err != nil {
 		_ = tx.Rollback()
 		return err
 	}
+	// Only clean up upload tokens for the deleted task's file, and only when
+	// no other unfinished task still needs them for resume. Previously this
+	// deleted every incomplete token, breaking resume for unrelated tasks.
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM upload_tokens
-		WHERE completed = 0
+		WHERE path = ? AND file_size = ? AND file_mtime_ns = ? AND storage = ?
 			AND NOT EXISTS (
 				SELECT 1 FROM tasks
 				WHERE tasks.path = upload_tokens.path
 					AND tasks.file_size = upload_tokens.file_size
 					AND tasks.file_mtime_ns = upload_tokens.file_mtime_ns
 					AND tasks.storage = upload_tokens.storage
-					AND tasks.status IN ('queued', 'running', 'paused')
+					AND tasks.status <> 'success'
 			)
-	`); err != nil {
+	`, path, fileSize, fileMtimeNS, storage); err != nil {
 		_ = tx.Rollback()
 		return err
 	}

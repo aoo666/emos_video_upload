@@ -164,7 +164,7 @@ func (s *Server) uploadGoogleDrive(ctx context.Context, task TaskRecord, file *o
 	if chunkSize < 5<<20 {
 		chunkSize = 5 << 20
 	}
-	offset, completed, err := queryGoogleOffset(ctx, s.httpClient, data.UploadURL, total)
+	offset, completed, err := queryGoogleOffset(ctx, s.uploadClient, data.UploadURL, total)
 	if err != nil {
 		return err
 	}
@@ -193,7 +193,7 @@ func (s *Server) uploadGoogleDrive(ctx context.Context, task TaskRecord, file *o
 			request.ContentLength = length
 			request.Header.Set("Content-Type", "application/octet-stream")
 			request.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, end, total))
-			response, err := s.httpClient.Do(request)
+			response, err := s.uploadClient.Do(request)
 			if err != nil {
 				lastErr = err
 			} else {
@@ -356,10 +356,7 @@ func (s *Server) uploadR2Multipart(ctx context.Context, task TaskRecord, file *o
 			pendingParts++
 		}
 	}
-	client := s.r2Client
-	if client == nil {
-		client = s.httpClient
-	}
+	client := s.uploadClient
 	uploadCtx, cancelUploads := context.WithCancel(ctx)
 	defer cancelUploads()
 	jobs := make(chan int)

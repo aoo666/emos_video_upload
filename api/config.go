@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -18,7 +19,7 @@ const (
 	defaultServerPort        = 8004
 	defaultFFprobePath       = "/usr/bin/ffprobe"
 	defaultHTTPTimeout       = 30 * time.Second
-	defaultR2UploadTimeout   = 10 * time.Minute
+	defaultUploadTimeout     = 10 * time.Minute
 	defaultChunkSize         = 100 << 20
 	defaultUploadConcurrency = 3
 	defaultUploadRetryMax    = 3
@@ -45,7 +46,7 @@ type Config struct {
 	FFprobePath string
 
 	HTTPTimeout          time.Duration
-	R2UploadTimeout      time.Duration
+	UploadTimeout        time.Duration
 	UploadChunkSizeBytes int64
 	UploadConcurrency    int
 	UploadRetryMax       int
@@ -100,7 +101,18 @@ func LoadConfig(envFile string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	r2UploadTimeout, err := parseDurationValue(values, "R2_UPLOAD_TIMEOUT", defaultR2UploadTimeout)
+	// UPLOAD_TIMEOUT covers large chunk uploads (Google Drive and R2).
+	// R2_UPLOAD_TIMEOUT is kept as a legacy alias.
+	uploadTimeout, err := parseDurationValue(values, "UPLOAD_TIMEOUT", 0)
+	if err != nil {
+		return Config{}, err
+	}
+	if uploadTimeout == 0 {
+		uploadTimeout, err = parseDurationValue(values, "R2_UPLOAD_TIMEOUT", defaultUploadTimeout)
+		if err != nil {
+			return Config{}, err
+		}
+	}
 	if err != nil {
 		return Config{}, err
 	}
@@ -127,7 +139,7 @@ func LoadConfig(envFile string) (Config, error) {
 		ServerPort:           serverPort,
 		FFprobePath:          firstNonEmpty(values["FFPROBE_PATH"], defaultFFprobePath),
 		HTTPTimeout:          httpTimeout,
-		R2UploadTimeout:      r2UploadTimeout,
+		UploadTimeout:        uploadTimeout,
 		UploadChunkSizeBytes: uploadChunkSize,
 		UploadConcurrency:    uploadConcurrency,
 		UploadRetryMax:       uploadRetryMax,
@@ -146,8 +158,8 @@ func (c Config) validateValues() error {
 	if c.HTTPTimeout <= 0 {
 		return errors.New("HTTP_TIMEOUT must be positive")
 	}
-	if c.R2UploadTimeout <= 0 {
-		return errors.New("R2_UPLOAD_TIMEOUT must be positive")
+	if c.UploadTimeout <= 0 {
+		return errors.New("UPLOAD_TIMEOUT must be positive")
 	}
 	if c.UploadChunkSizeBytes < minUploadChunkSize {
 		return fmt.Errorf("UPLOAD_CHUNK_SIZE_BYTES must be at least %d", minUploadChunkSize)
@@ -164,6 +176,9 @@ func (c Config) validateValues() error {
 func (c Config) ValidateServer() error {
 	if err := c.validateValues(); err != nil {
 		return err
+	}
+	if strings.TrimSpace(c.Username) == "" && !isLoopbackHost(c.ServerHost) {
+		return errors.New("USERNAME and PASSWORD are required when SERVER_HOST is not a loopback address")
 	}
 	if strings.TrimSpace(c.VideoRoot) == "" {
 		return errors.New("VIDEO_ROOT is required")
@@ -334,4 +349,16 @@ func parseDurationValue(values map[string]string, key string, fallback time.Dura
 		return 0, fmt.Errorf("%s must be a duration: %w", key, err)
 	}
 	return parsed, nil
+}
+
+// isLoopbackHost reports whether binding to host only exposes the server to
+// the local machine. Anything unrecognized is treated as non-loopback so
+// authentication stays mandatory.
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSpace(strings.ToLower(host))
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
