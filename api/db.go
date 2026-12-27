@@ -524,6 +524,22 @@ type UploadTokenRecord struct {
 	MediaID            string
 }
 
+// CleanupUploadTokens removes credential rows that are no longer needed:
+// completed uploads after a retention window, and expired incomplete tokens
+// that were never used for a save attempt. Rows with save_attempted set are
+// kept until completion so the idempotency check still works.
+func (d *Database) CleanupUploadTokens(ctx context.Context, now time.Time) (int64, error) {
+	result, err := d.sql.ExecContext(ctx, `
+		DELETE FROM upload_tokens
+		WHERE (completed = 1 AND updated_at < ?)
+		   OR (completed = 0 AND save_attempted = 0 AND expires_at != '' AND expires_at < ?)
+	`, formatTime(now.Add(-30*24*time.Hour)), formatTime(now.Add(-7*24*time.Hour)))
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 func (d *Database) GetUploadToken(ctx context.Context, cacheKey string) (UploadTokenRecord, error) {
 	return scanUploadToken(d.sql.QueryRowContext(ctx, `
 		SELECT cache_key, path, file_size, file_mtime_ns, storage, token_type,

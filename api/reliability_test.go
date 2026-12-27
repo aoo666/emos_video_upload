@@ -86,21 +86,21 @@ func TestLoginRateLimit(t *testing.T) {
 
 	// Anonymous probes must not count as failures.
 	for range maxLoginFailures + 5 {
-		if authenticated, retryAfter := auth.checkRequest(authRequest("", "", false)); authenticated || retryAfter != 0 {
+		if authenticated, retryAfter, _ := auth.checkRequest(authRequest("", "", false)); authenticated || retryAfter != 0 {
 			t.Fatalf("anonymous request: authenticated=%v retryAfter=%v", authenticated, retryAfter)
 		}
 	}
-	if authenticated, _ := auth.checkRequest(authRequest("admin", "secret", true)); !authenticated {
+	if authenticated, _, _ := auth.checkRequest(authRequest("admin", "secret", true)); !authenticated {
 		t.Fatal("correct credentials should work after anonymous probes")
 	}
 
 	for range maxLoginFailures {
-		if authenticated, _ := auth.checkRequest(authRequest("admin", "wrong", true)); authenticated {
+		if authenticated, _, _ := auth.checkRequest(authRequest("admin", "wrong", true)); authenticated {
 			t.Fatal("wrong credentials authenticated")
 		}
 	}
 	// Even correct credentials are refused while blocked.
-	authenticated, retryAfter := auth.checkRequest(authRequest("admin", "secret", true))
+	authenticated, retryAfter, _ := auth.checkRequest(authRequest("admin", "secret", true))
 	if authenticated || retryAfter <= 0 {
 		t.Fatalf("expected block after %d failures, authenticated=%v retryAfter=%v", maxLoginFailures, authenticated, retryAfter)
 	}
@@ -465,5 +465,122 @@ func TestUpdateProgressThrottlesAndWritesColumns(t *testing.T) {
 	got, err = db.GetTask(ctx, task.ID)
 	if err != nil || got.Stage != "合并分片" || got.UploadedBytes != 100 {
 		t.Fatalf("stage-change progress = %+v, err = %v", got, err)
+	}
+}
+
+func TestSessionCookieLoginAndCSRFGuard(t *testing.T) {
+	server := &Server{auth: NewAuth("admin", "secret")}
+	login := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+	login.SetBasicAuth("admin", "secret")
+	recorder := httptest.NewRecorder()
+	server.handleLogin(recorder, login)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("login status = %d", recorder.Code)
+	}
+	var session *http.Cookie
+	for _, cookie := range recorder.Result().Cookies() {
+		if cookie.Name == sessionCookie {
+			session = cookie
+		}
+	}
+	if session == nil || !session.HttpOnly {
+		t.Fatalf("expected HttpOnly session cookie, got %+v", session)
+	}
+
+	authenticated, _, viaCookie := server.auth.checkRequest(cookieRequest(session))
+	if !authenticated || !viaCookie {
+		t.Fatal("session cookie should authenticate")
+	}
+	tampered := *session
+	tampered.Value += "x"
+	if authenticated, _, _ := server.auth.checkRequest(cookieRequest(&tampered)); authenticated {
+		t.Fatal("tampered session cookie must not authenticate")
+	}
+
+	handler := server.authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	blocked := httptest.NewRecorder()
+	handler.ServeHTTP(blocked, cookieRequest(session))
+	if blocked.Code != http.StatusForbidden {
+		t.Fatalf("cookie write without header: status = %d", blocked.Code)
+	}
+	allowedRequest := cookieRequest(session)
+	allowedRequest.Header.Set("X-Requested-With", "XMLHttpRequest")
+	allowed := httptest.NewRecorder()
+	handler.ServeHTTP(allowed, allowedRequest)
+	if allowed.Code != http.StatusOK {
+		t.Fatalf("cookie write with header: status = %d", allowed.Code)
+	}
+}
+
+func cookieRequest(cookie *http.Cookie) *http.Request {
+	request := httptest.NewRequest(http.MethodPost, "/api/tasks", nil)
+	request.AddCookie(cookie)
+	return request
+}
+
+func TestCleanupUploadTokens(t *testing.T) {
+	ctx := context.Background()
+	db, err := OpenDatabase(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now()
+	insert := func(key string, completed, saveAttempted bool, updatedAt, expiresAt time.Time) {
+		record := UploadTokenRecord{
+			CacheKey: key, Path: "/videos/a.mkv", FileSize: 1, FileMtimeNS: 1,
+			Storage: "zn_r2_upload", TokenType: "multipart", FileID: key,
+			RawJSON: "{}", ExpiresAt: expiresAt, Completed: completed, SaveAttempted: saveAttempted,
+		}
+		if err := db.SaveUploadToken(ctx, record); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.sql.ExecContext(ctx, `UPDATE upload_tokens SET updated_at = ? WHERE cache_key = ?`,
+			formatTime(updatedAt), key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("old-completed", true, true, now.Add(-31*24*time.Hour), now.Add(-time.Hour))
+	insert("recent-completed", true, true, now.Add(-time.Hour), now.Add(-time.Hour))
+	insert("old-expired", false, false, now.Add(-10*24*time.Hour), now.Add(-8*24*time.Hour))
+	insert("save-attempted", false, true, now.Add(-10*24*time.Hour), now.Add(-8*24*time.Hour))
+	insert("active", false, false, now, now.Add(time.Hour))
+
+	removed, err := db.CleanupUploadTokens(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed != 2 {
+		t.Fatalf("removed = %d, want 2", removed)
+	}
+	for _, key := range []string{"recent-completed", "save-attempted", "active"} {
+		if _, err := db.GetUploadToken(ctx, key); err != nil {
+			t.Fatalf("%s should be kept: %v", key, err)
+		}
+	}
+}
+
+func TestSummarizeProbeSkipsAttachedPicture(t *testing.T) {
+	metadata := map[string]any{
+		"streams": []any{
+			map[string]any{
+				"codec_type": "video", "codec_name": "mjpeg",
+				"width": float64(500), "height": float64(500),
+				"disposition": map[string]any{"attached_pic": float64(1)},
+			},
+			map[string]any{
+				"codec_type": "video", "codec_name": "hevc",
+				"width": float64(3840), "height": float64(2160),
+				"avg_frame_rate": "24000/1001", "pix_fmt": "yuv420p10le",
+			},
+			map[string]any{"codec_type": "audio", "codec_name": "aac"},
+		},
+		"format": map[string]any{"duration": "3600.0", "bit_rate": "20000000"},
+	}
+	summary := summarizeProbe(metadata)
+	if summary.VideoStreams != 1 || summary.Width != 3840 || summary.VideoCodec != "hevc" {
+		t.Fatalf("unexpected summary: %+v", summary)
 	}
 }

@@ -14,7 +14,7 @@ import (
 func (s *Server) resolvePath(raw string) (string, error) {
 	root, err := filepath.EvalSymlinks(s.cfg.VideoRoot)
 	if err != nil {
-		return "", fmt.Errorf("resolve VIDEO_ROOT: %w", err)
+		return "", errors.New("video root cannot be resolved")
 	}
 	root, err = filepath.Abs(root)
 	if err != nil {
@@ -33,7 +33,7 @@ func (s *Server) resolvePath(raw string) (string, error) {
 	}
 	realCandidate, err := filepath.EvalSymlinks(candidate)
 	if err != nil {
-		return "", fmt.Errorf("resolve path: %w", err)
+		return "", errors.New("path cannot be resolved")
 	}
 	realCandidate, err = filepath.Abs(realCandidate)
 	if err != nil {

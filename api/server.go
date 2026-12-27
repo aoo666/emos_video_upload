@@ -98,6 +98,19 @@ func NewServer(cfg Config, static fs.FS) (*Server, error) {
 }
 
 func (s *Server) Serve(ctx context.Context) error {
+	s.cleanupUploadTokens(ctx)
+	go func() {
+		ticker := time.NewTicker(24 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.cleanupUploadTokens(ctx)
+			}
+		}
+	}()
 	if err := s.db.ResetRunningTasks(ctx); err != nil {
 		return err
 	}
@@ -126,6 +139,17 @@ func (s *Server) Serve(ctx context.Context) error {
 	case err := <-serverErr:
 		s.Close()
 		return err
+	}
+}
+
+func (s *Server) cleanupUploadTokens(ctx context.Context) {
+	removed, err := s.db.CleanupUploadTokens(ctx, time.Now())
+	if err != nil {
+		slog.Warn("upload token cleanup failed", "error", err)
+		return
+	}
+	if removed > 0 {
+		slog.Info("cleaned up stale upload tokens", "removed", removed)
 	}
 }
 
@@ -203,7 +227,7 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteCompletedTasks(w http.ResponseWriter, r *http.Request) {
 	count, err := s.db.DeleteCompletedTasks(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"deleted": count})
@@ -237,7 +261,7 @@ func (s *Server) handleSaveDirectoryMetadata(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if err := s.db.SaveDirectoryTODBID(r.Context(), path, input.TODBID); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"todb_id": input.TODBID})
@@ -307,8 +331,9 @@ func (s *Server) handleCreateBatchTasks(w http.ResponseWriter, r *http.Request) 
 	for _, task := range prepared {
 		created, inserted, err := s.db.CreateTask(r.Context(), task)
 		if err != nil {
+			slog.Error("batch task creation failed", "error", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]any{
-				"error":   err.Error(),
+				"error":   "internal server error",
 				"created": result,
 			})
 			return
@@ -329,7 +354,7 @@ func (s *Server) handleFilesTree(w http.ResponseWriter, r *http.Request) {
 	}
 	entries, err := os.ReadDir(path)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	result := make([]DirectoryEntry, 0)
@@ -363,7 +388,7 @@ func (s *Server) handleFilesScan(w http.ResponseWriter, r *http.Request) {
 	}
 	files, err := scanVideoFiles(path, input.Recursive)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"path": path, "files": files})
@@ -392,7 +417,7 @@ func (s *Server) handleFilesProbe(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleVideoTree(w http.ResponseWriter, r *http.Request) {
 	result, err := s.emos.GetVideoTree(r.Context(), r.URL.Query().Get("type"), r.URL.Query().Get("title"), r.URL.Query().Get("todb_id"))
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeUpstreamError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
@@ -411,7 +436,7 @@ func (s *Server) handleVideoBase(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := s.emos.GetVideoBase(r.Context(), itemType, itemID)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeUpstreamError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
@@ -491,12 +516,12 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	}
 	created, inserted, err := s.db.CreateTask(r.Context(), task)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	if inserted {
 		if err := s.tasks.Start(created.ID); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeInternalError(w, err)
 			return
 		}
 	}
@@ -522,7 +547,7 @@ func (s *Server) handleTaskList(w http.ResponseWriter, r *http.Request) {
 	offset := (page - 1) * limit
 	tasks, total, err := s.db.ListTasksPage(r.Context(), limit, offset)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	result := make([]taskStatusResponse, 0, len(tasks))
@@ -625,7 +650,7 @@ func (s *Server) handleTaskDelete(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "task not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -798,6 +823,18 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
+}
+
+// writeInternalError logs the detail server-side and returns a generic
+// message so filesystem paths and internals never reach the client.
+func writeInternalError(w http.ResponseWriter, err error) {
+	slog.Error("request failed", "error", err)
+	writeError(w, http.StatusInternalServerError, "internal server error")
+}
+
+func writeUpstreamError(w http.ResponseWriter, err error) {
+	slog.Error("upstream request failed", "error", err)
+	writeError(w, http.StatusBadGateway, "EMOS request failed")
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {

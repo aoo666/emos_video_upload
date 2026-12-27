@@ -4,16 +4,17 @@ import { defineStore } from 'pinia'
 
 export const useSignStore = defineStore('sign', () => {
   const username = useLocalStorage<string | null>('emos_username', null)
-  const authorizationHeader = useLocalStorage<string | null>('emos_authorization', null)
+  // Remove the plaintext credential stored by older versions; sessions now
+  // live in an HttpOnly cookie the page cannot read.
+  localStorage.removeItem('emos_authorization')
   const authEnabled = ref(true)
   const authenticated = ref(false)
   const fileStorages = ref<string[]>([])
 
   const isSignedIn = computed(() => !authEnabled.value || authenticated.value)
 
-  function setSession(nextUsername: string, authorization: string) {
+  function setSession(nextUsername: string) {
     username.value = nextUsername.trim()
-    authorizationHeader.value = authorization
   }
 
   function setAuthState(enabled: boolean, isAuthenticated: boolean) {
@@ -27,17 +28,11 @@ export const useSignStore = defineStore('sign', () => {
 
   function signOut() {
     username.value = null
-    authorizationHeader.value = null
     authenticated.value = false
-  }
-
-  function authorization() {
-    return authorizationHeader.value ?? ''
   }
 
   return {
     username,
-    authorizationHeader,
     authEnabled,
     authenticated,
     fileStorages,
@@ -46,7 +41,6 @@ export const useSignStore = defineStore('sign', () => {
     setAuthState,
     setFileStorages,
     signOut,
-    authorization,
   }
 })
 

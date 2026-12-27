@@ -47,7 +47,8 @@ export function useAuth() {
       await api.post('api/auth/login', {
         headers: { Authorization: authorization },
       })
-      sign.setSession(loginUsername.value, authorization)
+      sign.setSession(loginUsername.value)
+      loginPassword.value = ''
       sign.setAuthState(true, true)
       return true
     } catch (error) {
@@ -58,7 +59,12 @@ export function useAuth() {
     }
   }
 
-  function logout() {
+  async function logout() {
+    try {
+      await api.post('api/auth/logout')
+    } catch {
+      // Local sign-out still applies if the request fails.
+    }
     sign.signOut()
   }
 
